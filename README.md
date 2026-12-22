@@ -37,14 +37,4 @@ alongside it. WZ has no ground-truth reward labels.
 4. [plots.py](mauitd_wz/plots.py) exports raw arrival rewards, components
    in p1, p2, distance order, recorded-action Q, sampled maps and curves.
 
-## Verify
-
-```bash
-python -m unittest discover -s tests
-PYTHONPATH=. python scripts/verify.py ../data/WZ/preprocessed_qz_v3 ../irl_runs/wz_learned_itd/leader_follower
-```
-
-The optional second command checks the five local `negexpert_exact_100k`
-archives, including dataset hashes, split IDs, action pools, initialization
-and raw arrival predictions. It loads trusted checkpoints and requires no GPU.
-Training itself has no dependency on archived runs or other project packages.
+Training has no dependency on archived runs or other project packages.
