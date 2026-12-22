@@ -1,113 +1,50 @@
-# Multi-Agent Unilateral Inverse Temporal-Difference Learning
+# MAUITD_WZ
 
-Official code for **MA-UITD: Offline Multi-Agent Reward Inference for Characterizing Continuous Social Behavior**.
+A standalone prototype for YC025YC026, YC041YC042, YC045YC046, YC103YC104
+and YC127YC128. Run the commands below from this directory with a
+CUDA-compatible PyTorch environment and the WZ v3 smooth5 dt2 files.
 
-MA-UITD is an offline multi-agent inverse reinforcement learning algorithm for
-discrete or bounded continuous action spaces. This repository contains the
-compact implementation, the three benchmark configurations, the expert
-datasets used by those configurations, and task-specific evaluation code.
-
-## Installation
-
-The experiments were run with Python 3.10.20 and PyTorch 2.11.0 built for CUDA
-12.8. The recommended installation reproduces that environment:
+## Train
 
 ```bash
-git clone <repository-url>
-cd MA-UITD
-conda env create -f environment.yml
-conda activate mauitd
-```
-
-Alternatively, create a Python 3.10 virtual environment and install the pinned
-requirements:
-
-```bash
-python3.10 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
+setsid --fork python -u -m mauitd_wz.train ../data/WZ/preprocessed_qz_v3 runs/paper > paper.log 2>&1
 ```
 
-The pinned `vmas==1.5.2` dependency provides the simulator used by Gems. A CUDA
-12.8-capable NVIDIA driver is required for the supplied CUDA environment. To use
-a different PyTorch build, install that build first and remove the pinned
-`torch` line from `requirements.txt`.
+Pairs run sequentially. Append `--pair YC025YC026` before redirection to
+train one pair. Each pair needs a fresh output directory. Check its
+`run.pid` and `status.json` for startup. The selected checkpoint is
+`best_model.pt`. Training history and raw reward diagnostics are written
+alongside it. WZ has no ground-truth reward labels.
 
-## Training and evaluation
+## Read the implementation
 
-Train MA-UITD on one of the three tasks from the repository root:
+1. [data.py](mauitd_wz/data.py) validates trajectories and computes neck
+   displacement. Seed 0 splits whole source trials 90/10 for training and
+   validation. QC cuts contribute to NCE only.
+2. [model.py](mauitd_wz/model.py) keeps physical mouse order for both agents.
+   One shared position MLP (2→128→64→8) runs twice. A distance MLP
+   (1→64→32→4) supplies the final four features. Each agent has a separate
+   20-vector of reward weights and a Psi head (7→256→128→20) taking both
+   positions, distance and its own scaled action. Hidden layers use
+   LeakyReLU (0.01) and dropout (0.3).
+3. [train.py](mauitd_wz/train.py) runs 100,000 alternating updates with
+   seed 0 and batch size 256. NCE updates Psi and weights using 16 exact
+   training actions per agent sampled with replacement. TD updates Phi and
+   Psi using arrival Phi plus 0.99 times target Psi at the next recorded
+   action. True terminals omit continuation. Eight fixed validation banks
+   select the earliest minimum NCE checkpoint every 2,000 steps.
+4. [plots.py](mauitd_wz/plots.py) exports raw arrival rewards, components
+   in p1, p2, distance order, recorded-action Q, sampled maps and curves.
+
+## Verify
 
 ```bash
-python -m mauitd.train mauitd/configs/spread.yaml
-python -m mauitd.train mauitd/configs/push.yaml
-python -m mauitd.train mauitd/configs/gems.yaml
+python -m unittest discover -s tests
+PYTHONPATH=. python scripts/verify.py ../data/WZ/preprocessed_qz_v3 ../irl_runs/wz_learned_itd/leader_follower
 ```
 
-Each command loads the expert trajectories, constructs disjoint episode-level
-training, validation, and test splits, alternates behavioral and inverse-TD
-updates, restores the checkpoint with the lowest validation behavioral loss,
-and evaluates the recovered reward and policy.
-
-To rerun evaluation for an existing output directory without retraining:
-
-```bash
-python -m mauitd.evaluation <output-directory>
-```
-
-## Dataset interface
-
-Additional tasks can use the common loader by storing an `.npz` file with:
-
-```text
-states          current inputs to Psi
-arrival_states  arrival-state inputs to Phi
-actions         per-agent demonstrated actions
-episode_id
-step_id
-terminated
-truncated
-```
-
-Set `dataset.format` to `canonical` in the task configuration. Episode IDs keep
-n-step targets within trajectory boundaries.
-
-## Policy imitation
-
-### Simple Spread
-
-In this cooperative task, two agents coordinate to cover two landmarks while
-avoiding collisions.
-
-![Expert and MA-UITD policies in Simple Spread](assets/animations/simple_spread.gif)
-
-### Simple Push
-
-In this competitive task, a good agent tries to reach a target landmark while
-an adversary obstructs it through physical interaction.
-
-![Expert and MA-UITD cross-play policies in Simple Push](assets/animations/simple_push.gif)
-
-### Gems
-
-In this mixed-motive task, Red and Blue can collect their respective private
-gems or coordinate to collect the more valuable purple gem; the episode ends
-when any gem is collected.
-
-![Expert and MA-UITD policies in Gems](assets/animations/gems.gif)
-
-## Reward recovery
-
-### Simple Spread
-
-![Simple Spread expert demonstration and recovered arrival-state rewards](assets/animations/simple_spread_reward_recovery_smooth.gif)
-
-### Simple Push
-
-![Simple Push expert demonstration and recovered arrival-state rewards](assets/animations/simple_push_reward_recovery_smooth.gif)
-
-### Gems
-
-![Gems expert demonstration and recovered arrival-state rewards](assets/animations/gems_reward_recovery_smooth.gif)
-
-![Gems private-goal expert demonstration and recovered arrival-state rewards](assets/animations/gems_private_reward_recovery_smooth.gif)
+The optional second command checks the five local `negexpert_exact_100k`
+archives, including dataset hashes, split IDs, action pools, initialization
+and raw arrival predictions. It loads trusted checkpoints and requires no GPU.
+Training itself has no dependency on archived runs or other project packages.
