@@ -1,1 +1,1 @@
-"""Five-pair WZ MA-UITD prototype."""
+"""MA-UITD for paired trajectories."""

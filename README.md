@@ -1,28 +1,78 @@
 # MAUITD_WZ
 
-A standalone prototype for YC025YC026, YC041YC042, YC045YC046, YC103YC104
-and YC127YC128. Run the commands below from this directory with a
-CUDA-compatible PyTorch environment and the WZ v3 smooth5 dt2 files.
+Infer separate rewards for two agents moving in a shared 2D space.
+Each reward adds two position terms and one inter-agent distance term.
+Actions are observed XY displacements. No reward labels are required.
 
 ## Train
 
 ```bash
 python -m pip install -r requirements.txt
-setsid --fork python -u -m mauitd_wz.train ../data/WZ/preprocessed_qz_v3 runs/paper > paper.log 2>&1
+setsid --fork python -u -m mauitd_wz.train data/session.npz runs/session > session.log 2>&1
 ```
 
-Pairs run sequentially. Append `--pair YC025YC026` before redirection to
-train one pair. Each pair needs a fresh output directory. Check its
+For a short CPU check add `--device cpu --steps 2` before redirection.
+The default is 100,000 updates on CUDA. To fit independent models
+sequentially, pass a directory. By default every .npz file in it is used.
+Filter with a quoted filename glob to select a subset.
+
+```bash
+setsid --fork python -u -m mauitd_wz.train data runs/batch --pattern 'session*.npz' > batch.log 2>&1
+```
+
+Directory mode creates one subdirectory per filename stem, such as
+`runs/batch/session`. Each run needs a fresh output directory. Check its
 `run.pid` and `status.json` for startup. The selected checkpoint is
 `best_model.pt`. Training history and raw reward diagnostics are written
-alongside it. WZ has no ground-truth reward labels.
+alongside it.
+
+## Input format
+
+Each row is one simultaneous transition for both agents. Keep agent
+identities fixed across rows. Use at least ten independent trials.
+
+| NPZ key | Shape | Meaning |
+|---|---|---|
+| `s1`, `s2` | (N, 2) each | Current XY positions in [0, 1] |
+| `next_s1`, `next_s2` | (N, 2) each | Arrival XY positions in the same coordinates |
+| `episode_id` | (N,) | Unique integer identifier per continuous fragment |
+| `step_id` | (N,) | Consecutive integers starting at zero within each fragment |
+| `terminated` | (N,) | True only at a natural trial end |
+| `truncated` | (N,) | True only at a recording cut or missing continuation |
+| `source_trial_no` | (N,) | Integer trial identifier, defaults to episode_id |
+
+Use the same origin and spatial scale for both agents and both axes
+to preserve Euclidean distances. Mark exactly one end flag on each
+fragment's last transition and neither elsewhere. If a trial has multiple
+fragments, supply the same source_trial_no for all of them. Rows can be
+shuffled. Within each fragment the arrival must match the next current state.
+Optional a1 and a2 arrays must equal the respective displacements.
+
+For complete, equal-length trials, start with a normalized array
+`xy` of shape (trials, frames, 2 agents, 2 coordinates).
+
+```python
+import numpy as np
+
+trials, frames, _, _ = xy.shape
+step = np.tile(np.arange(frames - 1), trials)
+np.savez("session.npz",
+         s1=xy[:, :-1, 0].reshape(-1, 2), s2=xy[:, :-1, 1].reshape(-1, 2),
+         next_s1=xy[:, 1:, 0].reshape(-1, 2), next_s2=xy[:, 1:, 1].reshape(-1, 2),
+         episode_id=np.repeat(np.arange(trials), frames - 1), step_id=step,
+         terminated=step == frames - 2, truncated=np.zeros_like(step, dtype=bool))
+```
+
+XY inputs use training rows for action scaling. Original WZ v3 files
+with three-coordinate poses are recognized automatically and retain
+their body-frame checks and historical whole-file displacement scaling.
 
 ## Read the implementation
 
-1. [data.py](mauitd_wz/data.py) validates trajectories and computes neck
+1. [data.py](mauitd_wz/data.py) validates trajectories and computes XY
    displacement. Seed 0 splits whole source trials 90/10 for training and
    validation. QC cuts contribute to NCE only.
-2. [model.py](mauitd_wz/model.py) keeps physical mouse order for both agents.
+2. [model.py](mauitd_wz/model.py) keeps a fixed agent order.
    One shared position MLP (2→128→64→8) runs twice. A distance MLP
    (1→64→32→4) supplies the final four features. Each agent has a separate
    20-vector of reward weights and a Psi head (7→256→128→20) taking both

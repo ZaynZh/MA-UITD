@@ -1,4 +1,4 @@
-"""Alternating NCE and one-step arrival TD for the paper configuration."""
+"""Train MA-UITD on two-agent XY transitions or WZ v3 trajectories."""
 import argparse
 import copy
 import json
@@ -12,8 +12,6 @@ from torch.nn import functional as F
 from .data import load_data, tensor_data, train_validation_source_trials, transition_next_indices
 from .model import VARIANT, WZITD, load_checkpoint
 from .plots import diagnostics
-
-PAIRS = ("YC025YC026", "YC041YC042", "YC045YC046", "YC103YC104", "YC127YC128")
 
 
 def negatives(pools, size, rng):
@@ -66,6 +64,8 @@ def train(path, out, device, steps=100_000):
     training, validation = rows["training"], rows["validation"]
     following = transition_next_indices(data)
     eligible = training[~data["truncated"][training].astype(bool)]
+    if not len(eligible):
+        raise ValueError("No training transitions eligible for TD")
     x = tensor_data(data, device)
     torch.manual_seed(0)
     model = WZITD(data["action_low"], data["action_high"]).to(device)
@@ -88,7 +88,9 @@ def train(path, out, device, steps=100_000):
     write("config.json", dict(dataset=str(path), seed=0, split_seed=0, steps=steps,
                               model=VARIANT, device=device, gamma=.99, batch_size=256,
                               negative_proposal="expert_dataset", negatives=16,
-                              learning_rate=.0001, weight_l1=.05, target_tau=.0001))
+                              learning_rate=.0001, weight_l1=.05, target_tau=.0001,
+                              action_low=data["action_low"].tolist(),
+                              action_high=data["action_high"].tolist()))
     write("splits.json", {k: v.tolist() for k, v in groups.items()})
     write("status.json", dict(status="running", step=0))
     history = []
@@ -144,10 +146,26 @@ def train(path, out, device, steps=100_000):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("data", type=Path)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--pair", choices=PAIRS)
+    parser.add_argument("data", type=Path, help="One .npz file or a directory of datasets")
+    parser.add_argument("output", type=Path, help="New run directory or parent for batch runs")
+    parser.add_argument("--pattern", help="Filename glob for a directory (default *.npz)")
+    parser.add_argument("--steps", type=int, default=100_000)
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
-    for pair in ([args.pair] if args.pair else PAIRS):
-        train(args.data / f"{pair}_smooth5_dt2.npz", args.output / pair, args.device)
+    if args.steps < 1:
+        parser.error("--steps must be positive")
+    if args.data.is_dir():
+        files = sorted(p for p in args.data.iterdir() if p.is_file()
+                       and p.suffix == ".npz" and p.match(args.pattern or "*.npz"))
+        if not files:
+            parser.error("No matching .npz datasets")
+        jobs = [(p, args.output / p.stem) for p in files]
+    elif args.data.is_file() and args.data.suffix == ".npz" and not args.pattern:
+        jobs = [(args.data, args.output)]
+    else:
+        parser.error("Supply a .npz file or a directory with an optional --pattern")
+    for _, out in jobs:
+        if out.exists():
+            parser.error(f"Output already exists: {out}")
+    for path, out in jobs:
+        train(path, out, args.device, args.steps)

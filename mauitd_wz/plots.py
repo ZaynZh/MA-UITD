@@ -73,7 +73,8 @@ def diagnostics(model, x, data, history, out):
             for (row, col), ax in np.ndenumerate(axes):
                 im = ax.imshow(values[row, col, :, :, i], origin="lower", extent=(0, 1, 0, 1))
                 ax.scatter(*fixed[col], marker="x", color="red", clip_on=False)
-                ax.set_title(f"Move p{row+1}, fix p{2-row} at {['North','East','Center','SW'][col]}")
+                px, py = fixed[col]
+                ax.set_title(f"Move p{row+1}, fix p{2-row} at ({px:g}, {py:g})")
                 fig.colorbar(im, ax=ax, shrink=.75)
             fig.suptitle(f"Reward {i+1} {suffix.strip('_')} · sampled grid may include off-support states")
             save(fig, out / f"reward_r{i+1}{suffix}.png")

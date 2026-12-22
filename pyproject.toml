@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "mauitd-wz"
 version = "0.1.0"
-description = "MA-UITD for the five WZ mouse pairs"
+description = "MA-UITD for two-agent position trajectories"
 requires-python = ">=3.10"
 dependencies = ["numpy", "torch", "matplotlib"]
 

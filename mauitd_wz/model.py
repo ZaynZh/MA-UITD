@@ -1,4 +1,4 @@
-"""The fixed physical-order model used in the five paper runs."""
+"""Shared position and distance features in physical agent order."""
 import math
 
 import torch

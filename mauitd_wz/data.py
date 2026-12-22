@@ -1,34 +1,51 @@
-"""WZ v3 validation, neck displacements and whole-trial splits."""
+"""Two-agent position transitions, optional WZ v3 poses and whole-trial splits."""
 from pathlib import Path
 
 import numpy as np
 import torch
 
-REQUIRED = ("s1", "s2", "a1", "a2", "next_s1", "next_s2", "episode_id",
-            "step_id", "source_trial_no", "done", "terminated", "truncated",
-            "action_low", "action_high")
+POSITIONS = ("s1", "s2", "next_s1", "next_s2")
+REQUIRED = (*POSITIONS, "episode_id", "step_id", "terminated", "truncated")
 
 
-def validate_dataset(path: str | Path) -> tuple[dict, float]:
-    """Validate WZ v3 shape, fragment continuity, flags, and body-frame dynamics."""
+def load_data(path: str | Path) -> dict:
+    """Accept normalized XY or WZ v3 input, preserving physical agent order."""
     with np.load(path, allow_pickle=False) as source:
-        data = {key: source[key] for key in source.files}
-    missing = sorted(set(REQUIRED) - set(data))
-    if missing:
-        raise ValueError(f"WZ dataset missing keys: {missing}")
+        missing = sorted(set(REQUIRED) - set(source.files))
+        if missing:
+            raise ValueError(f"Dataset missing keys: {missing}")
+        keys = (*REQUIRED, "source_trial_no", "done", "a1", "a2", "action_low",
+                "action_high", "dynamics_model", "boundary_policy")
+        data = {key: source[key] for key in keys if key in source.files}
+    if data["s1"].ndim != 2 or data["s1"].shape[1] not in (2, 3):
+        raise ValueError("Expected [N,2] positions or [N,3] WZ poses")
+    wz = data["s1"].shape[1] == 3
     n = len(data["s1"])
     if n == 0:
-        raise ValueError("Empty WZ dataset")
-    for name in ("s1", "s2", "a1", "a2", "next_s1", "next_s2"):
+        raise ValueError("Empty dataset")
+    for name in POSITIONS:
         value = data[name]
-        if value.shape != (n, 3) or not np.isfinite(value).all():
-            raise ValueError(f"{name} must be finite [N,3]")
-    for name in ("episode_id", "step_id", "source_trial_no", "done", "terminated", "truncated"):
-        if data[name].shape != (n,):
-            raise ValueError(f"{name} must be [N]")
-    terminated, truncated, done = (data[key].astype(bool) for key in ("terminated", "truncated", "done"))
-    if np.any(terminated & truncated) or not np.array_equal(done, terminated | truncated):
-        raise ValueError("Invalid terminated/truncated/done flags")
+        if (value.shape != data["s1"].shape or value.dtype.kind not in "fiu"
+                or not np.isfinite(value).all()):
+            raise ValueError(f"{name} must be finite and match s1")
+        if np.any((value[:, :2] < 0) | (value[:, :2] > 1)):
+            raise ValueError(f"Normalize {name} XY coordinates to [0,1]")
+    if wz and "source_trial_no" not in data:
+        raise ValueError("WZ fragments need source_trial_no")
+    data.setdefault("source_trial_no", data["episode_id"])
+    validate_boundaries(data, n)
+    if wz:
+        validate_wz(data)
+    return project_positions(data, wz)
+
+
+def validate_wz(data):
+    for key in ("a1", "a2", "action_low", "action_high", "done"):
+        if key not in data:
+            raise ValueError(f"WZ input missing {key}")
+    for key in ("a1", "a2"):
+        if data[key].shape != data["s1"].shape or not np.isfinite(data[key]).all():
+            raise ValueError(f"{key} must be finite [N,3]")
     low = np.asarray(data["action_low"], dtype=np.float32)
     high = np.asarray(data["action_high"], dtype=np.float32)
     if low.shape != (3,) or high.shape != (3,) or not np.isfinite(low).all() or not np.isfinite(high).all() or not np.all(high > low):
@@ -39,6 +56,21 @@ def validate_dataset(path: str | Path) -> tuple[dict, float]:
         raise ValueError("Expected WZ v3 body-frame dynamics")
     if str(data.get("boundary_policy", "")) != "true_trial_end_terminated_qc_split_truncated_v3":
         raise ValueError("Expected WZ v3 boundary policy")
+    check_dynamics(data)
+
+
+def validate_boundaries(data, n):
+    for key in ("episode_id", "step_id", "source_trial_no"):
+        if data[key].shape != (n,) or data[key].dtype.kind not in "iu":
+            raise ValueError(f"{key} must be integer [N]")
+    for key in ("terminated", "truncated", "done"):
+        if key in data:
+            if data[key].shape != (n,) or not np.isin(data[key], [0, 1]).all():
+                raise ValueError(f"{key} must be binary [N]")
+            data[key] = data[key].astype(bool)
+    done = data["terminated"] | data["truncated"]
+    if np.any(data["terminated"] & data["truncated"]) or not np.array_equal(data.get("done", done), done):
+        raise ValueError("Invalid terminated/truncated/done flags")
     if np.any(data["step_id"] < 0):
         raise ValueError("Negative step ID")
 
@@ -59,6 +91,8 @@ def validate_dataset(path: str | Path) -> tuple[dict, float]:
         if adjacent.any() and np.max(np.abs(data[f"next_s{i}"][order[:-1][adjacent]] - data[f"s{i}"][order[1:][adjacent]])) > 2e-6:
             raise ValueError(f"Agent {i} fragment state discontinuity")
 
+
+def check_dynamics(data):
     error = 0.0
     for i in (1, 2):
         state, action, arrival = (data[key].astype(np.float64) for key in (f"s{i}", f"a{i}", f"next_s{i}"))
@@ -72,28 +106,29 @@ def validate_dataset(path: str | Path) -> tuple[dict, float]:
                     float(np.max(np.abs(angle_error))))
     if error > 2e-6:
         raise ValueError(f"WZ body-frame dynamics error {error:.3g}")
-    return data, error
 
 
-def project_neck_point(source: dict) -> dict:
-    """Express each recorded transition as an exact 2D neck displacement."""
+def project_positions(source, wz):
+    """Express each recorded transition as a 2D displacement."""
     data = dict(source)
     for agent in (1, 2):
         state = np.asarray(source[f"s{agent}"][:, :2], dtype=np.float32).copy()
         arrival = np.asarray(source[f"next_s{agent}"][:, :2], dtype=np.float32).copy()
         action = arrival - state
-        if not np.isfinite(action).all() or not np.allclose(
-                np.clip(state + action, 0, 1), arrival, atol=1e-7, rtol=0):
-            raise ValueError("Neck point displacement does not reproduce arrival state")
+        key = f"a{agent}"
+        if not wz and key in source and (source[key].shape != action.shape or
+                not np.allclose(source[key], action, atol=1e-6, rtol=0)):
+            raise ValueError(f"{key} must equal next_s{agent} - s{agent}")
         data[f"s{agent}"], data[f"next_s{agent}"], data[f"a{agent}"] = state, arrival, action
-    actions = np.concatenate((data["a1"], data["a2"]), axis=0)
+    # Preserve historical WZ scaling. Fit new datasets on training rows only.
+    rows = slice(None) if wz else train_validation_source_trials(data)[1]["training"]
+    actions = np.concatenate((data["a1"][rows], data["a2"][rows]), axis=0)
     data["action_low"] = actions.min(axis=0)
     data["action_high"] = actions.max(axis=0)
-    if not np.all(data["action_high"] > data["action_low"]):
-        raise ValueError("Degenerate neck displacement bounds")
-    data["dynamics_model"] = np.asarray("clipped_neck_point_displacement_v1")
+    constant = data["action_high"] == data["action_low"]
+    data["action_low"][constant] -= 1
+    data["action_high"][constant] += 1
     return data
-
 
 
 def train_validation_source_trials(data: dict, seed: int = 0) -> tuple[dict, dict]:
@@ -119,12 +154,6 @@ def transition_next_indices(data: dict) -> np.ndarray:
     return result
 
 
-
 def tensor_data(data: dict, device: str) -> dict:
     return {name: torch.as_tensor(data[name], device=device) for name in
             ("s1", "s2", "a1", "a2", "next_s1", "next_s2", "terminated")}
-
-
-def load_data(path):
-    source, _ = validate_dataset(path)
-    return project_neck_point(source)
