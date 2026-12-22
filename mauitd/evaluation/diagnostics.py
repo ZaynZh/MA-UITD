@@ -22,7 +22,10 @@ plt.rcParams.update({
     'pdf.fonttype': 42,
 })
 
-from ..data import load_trajectories, split_episodes
+from ..data import build_n_step_windows, load_trajectories, split_episodes
+from ..losses import behavior_loss, successor_loss
+from ..sampling import continuous_action_sampler
+from ..train import _split_seed
 from .rollouts import evaluate_policy, push_reward, spread_reward, spread_reward_input
 
 
@@ -31,9 +34,17 @@ def write_json(path: Path, value: dict) -> None:
 
 
 def association(truth: np.ndarray, inferred: np.ndarray) -> dict:
+    result = {
+        "mse": float(np.mean((truth - inferred) ** 2)),
+        "true_mean": float(np.mean(truth)),
+        "learned_mean": float(np.mean(inferred)),
+        "true_std": float(np.std(truth)),
+        "learned_std": float(np.std(inferred)),
+    }
     if np.ptp(truth) < 1e-12 or np.ptp(inferred) < 1e-12:
-        return {"pcc": None, "scc": None}
+        return {**result, "pcc": None, "scc": None}
     return {
+        **result,
         "pcc": float(pearsonr(truth, inferred).statistic),
         "scc": float(spearmanr(truth, inferred).statistic),
     }
@@ -53,7 +64,7 @@ def discounted_returns(rewards, episode_id, step_id, gamma):
 
 @torch.no_grad()
 def predict(model, values: np.ndarray, batch_size: int = 4096) -> np.ndarray:
-    device = model.reward_weights.device
+    device = next(model.parameters()).device
     batches = []
     for start in range(0, len(values), batch_size):
         x = torch.as_tensor(values[start : start + batch_size], dtype=torch.float32, device=device)
@@ -80,6 +91,128 @@ def dataset_record(model, data, source, rows, gamma):
         "step_id": step_id,
     }
     return arrays
+
+
+@torch.no_grad()
+def behavioral_and_td_metrics(model, data, split, config, batch_size=4096):
+    """Evaluate behavioral fit and selected-model self-TD errors."""
+
+    device = next(model.parameters()).device
+    rows = torch.as_tensor(split.test, device=device)
+    nll_total = 0.0
+    discrete = model.action_encoder.kind == "discrete"
+    correct = np.zeros(model.num_agents, dtype=np.float64) if discrete else None
+    negative_sampler = None
+    negative_generator = None
+    if not discrete:
+        training_rows = torch.as_tensor(split.training, device=device)
+        negative_sampler = continuous_action_sampler(
+            config["training"].get("negative_sampling", "expert_marginal"),
+            data.actions[training_rows],
+            model.action_encoder.scale,
+        )
+        negative_generator = torch.Generator(device=device).manual_seed(10_001)
+    for batch in rows.split(batch_size):
+        negatives = None
+        if negative_sampler is not None:
+            negatives = negative_sampler.sample(
+                len(batch), config["training"]["negatives"], negative_generator
+            )
+        loss = behavior_loss(
+            model,
+            data.states[batch],
+            data.actions[batch],
+            negatives,
+            temperature=config["training"]["temperature"],
+        )
+        nll_total += len(batch) * float(loss)
+        if discrete:
+            for agent in range(model.num_agents):
+                predicted = model.all_discrete_q(data.states[batch], agent).argmax(1)
+                correct[agent] += float((predicted == data.actions[batch, agent]).sum())
+
+    windows = build_n_step_windows(data, config["n_step"], config["gamma"])
+    eligible = np.asarray(split.test)[windows.eligible[np.asarray(split.test)]]
+    td_total = np.zeros(model.num_agents, dtype=np.float64)
+    for start in range(0, len(eligible), batch_size):
+        batch = torch.as_tensor(eligible[start : start + batch_size], device=device)
+        losses = successor_loss(
+            model,
+            model,
+            data.states,
+            data.actions,
+            data.arrival_states,
+            batch,
+            windows.step_rows[batch],
+            windows.step_weights[batch],
+            windows.bootstrap_rows[batch],
+            windows.bootstrap_discount[batch],
+        )
+        td_total += len(batch) * losses.cpu().numpy()
+    result = {
+        "rows": len(rows),
+        "behavioral_loss": nll_total / len(rows),
+        "behavioral_objective": (
+            "exact discrete negative log likelihood"
+            if discrete
+            else (
+                "uncorrected uniform-action NCE"
+                if config["training"].get("negative_sampling", "expert_marginal") == "uniform"
+                else "uncorrected expert-marginal NCE"
+            )
+        ),
+        "self_td_rows": len(eligible),
+        "self_td_mse_per_agent": (td_total / len(eligible)).tolist(),
+        "self_td_mse": float(td_total.mean() / len(eligible)),
+        "td_target": "selected model self bootstrap with recorded continuation action",
+    }
+    if discrete:
+        result.update({
+            "behavioral_nll": result["behavioral_loss"],
+            "action_accuracy_per_agent": (correct / len(rows)).tolist(),
+            "action_accuracy": float(correct.sum() / (len(rows) * model.num_agents)),
+        })
+    else:
+        result["nce_negatives"] = config["training"]["negatives"]
+        result["negative_sampling"] = config["training"].get(
+            "negative_sampling", "expert_marginal"
+        )
+    return result
+
+
+def reward_metrics(values: dict) -> dict:
+    return {
+        f"agent{agent + 1}": {
+            "immediate_reward": association(
+                values["truth"][:, agent], values["inferred"][:, agent]
+            ),
+            "reward_to_go": association(
+                values["true_rtg"][:, agent], values["learned_rtg"][:, agent]
+            ),
+        }
+        for agent in range(values["truth"].shape[1])
+    }
+
+
+def rollout_return_metrics(values: dict, gamma: float) -> dict:
+    result = {}
+    episodes = np.unique(values["episode_id"])
+    for source, key in (("truth", "true"), ("inferred", "inferred")):
+        undiscounted = []
+        discounted = []
+        for episode in episodes:
+            rows = values["episode_id"] == episode
+            rewards = values[source][rows]
+            steps = values["step_id"][rows]
+            undiscounted.append(rewards.sum(axis=0))
+            discounted.append((rewards * (gamma ** steps)[:, None]).sum(axis=0))
+        result[f"mean_{key}_undiscounted_return_per_agent"] = np.mean(
+            undiscounted, axis=0
+        ).tolist()
+        result[f"mean_{key}_discounted_return_per_agent"] = np.mean(
+            discounted, axis=0
+        ).tolist()
+    return result
 
 
 def binned(x: np.ndarray, y: np.ndarray, bins: int = 20) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -169,6 +302,58 @@ def push_reward_distance_figure(source, test_rows, test):
 def save(fig: plt.Figure, path: Path) -> None:
     fig.savefig(path, dpi=300, bbox_inches="tight")
     plt.close(fig)
+
+
+def scatter_and_error_plots(datasets: dict, output: Path) -> None:
+    """Reference-style raw training/test reward, RTG, and error diagnostics."""
+
+    for truth_key, learned_key, filename, label in (
+        ("truth", "inferred", "reward_scatter.png", "Immediate reward"),
+        ("true_rtg", "learned_rtg", "reward_to_go_scatter.png", "Reward-to-go"),
+    ):
+        fig, axes = plt.subplots(2, 2, figsize=(7.4, 6.8), layout="constrained")
+        for row, split_name in enumerate(("training", "test")):
+            values = datasets[split_name]
+            for agent in range(2):
+                truth = values[truth_key][:, agent]
+                learned = values[learned_key][:, agent]
+                axis = axes[row, agent]
+                axis.scatter(truth, learned, s=5, alpha=.22, color="#2878B5", rasterized=True)
+                low = min(float(truth.min()), float(learned.min()))
+                high = max(float(truth.max()), float(learned.max()))
+                axis.plot((low, high), (low, high), color="black", linewidth=1)
+                axis.set(
+                    title=f"{split_name.title()}, agent {agent + 1}",
+                    xlabel=f"True {label.lower()}",
+                    ylabel=f"Raw learned {label.lower()}",
+                )
+                axis.grid(alpha=.2)
+        save(fig, output / filename)
+
+    fig, axes = plt.subplots(1, 2, figsize=(7.4, 3.2), layout="constrained")
+    colors = ("#2878B5", "#D65F5F")
+    for axis, split_name in zip(axes, ("training", "test")):
+        values = datasets[split_name]
+        for agent, color in enumerate(colors):
+            error = values["inferred"][:, agent] - values["truth"][:, agent]
+            axis.hist(
+                error,
+                bins=60,
+                density=True,
+                histtype="step",
+                linewidth=1.4,
+                color=color,
+                label=f"Agent {agent + 1}",
+            )
+        axis.axvline(0, color="black", linewidth=1)
+        axis.set(
+            title=split_name.title(),
+            xlabel="Raw learned reward error",
+            ylabel="Density",
+        )
+        axis.grid(alpha=.2)
+    axes[0].legend()
+    save(fig, output / "reward_error_distributions.png")
 
 
 def task_distances(config, source, rows):
@@ -271,7 +456,7 @@ def gems_counterfactual_spatial_figure(xx, yy, slices):
         )
         colorbar = fig.colorbar(image, ax=axis, shrink=0.82, pad=0.03)
         colorbar.set_label("Raw reward")
-    fig.suptitle("Move Red; Blue fixed at the purple gem", fontsize=9)
+    fig.suptitle("Blue fixed at the purple gem (potentially off-support, independent color scales)", fontsize=9)
 
     plot_data = {
         "x": xx,
@@ -280,6 +465,7 @@ def gems_counterfactual_spatial_figure(xx, yy, slices):
         "fixed_agent": np.asarray(1),
         "fixed_agent_position": gems[0, 2],
         "gem_positions": gems[0],
+        "query_support": np.asarray("counterfactual, potentially off-support"),
         "true_reward": truth,
         "learned_reward": inferred,
     }
@@ -290,6 +476,7 @@ def make_plots(model, history, datasets, source, test_rows, config, output):
     colors = {"truth": "black", "learned": "#2878B5"}
 
     test = datasets["test"]
+    scatter_and_error_plots(datasets, output)
     if config["name"] == "simple_push_discrete":
         fig, plot_data = push_reward_distance_figure(source, test_rows, test)
         save(fig, output / "reward_vs_distance.png")
@@ -354,7 +541,12 @@ def make_plots(model, history, datasets, source, test_rows, config, output):
                 axes[moving, column].scatter(positions[0, fixed, 0], positions[0, fixed, 1], s=22, color="black")
                 axes[moving, column].set(title=titles[column], xlabel="x", ylabel="y")
                 fig.colorbar(image, ax=axes[moving, column], shrink=.72)
-        spatial.update({"x": xx, "y": yy})
+        fig.suptitle("Counterfactual spatial queries (potentially off-support, independent color scales)")
+        spatial.update({
+            "x": xx,
+            "y": yy,
+            "query_support": np.asarray("counterfactual; potentially off-support"),
+        })
     save(fig, output / "reward_spatial_slices.png")
     np.savez_compressed(output / "spatial_slice_values.npz", **spatial)
 
@@ -363,7 +555,7 @@ def make_plots(model, history, datasets, source, test_rows, config, output):
     for axis, key, title in zip(
         axes,
         ("behavioral_loss", "validation_behavioral_loss", "inverse_td_loss"),
-        ("Training NCE", "Validation NCE", "Inverse TD"),
+        ("Training behavioral NLL", "Validation behavioral NLL", "Inverse TD"),
     ):
         axis.plot(steps, [entry[key] for entry in history])
         axis.set(title=title, xlabel="Update", ylabel="Loss"); axis.grid(alpha=.2)
@@ -383,27 +575,46 @@ def evaluate_run(model, data, split, config, history, run):
         datasets[name] = dataset_record(model, data, source, rows, config["gamma"])
         np.savez_compressed(diagnostic_dir / f"{name}_values.npz", **datasets[name])
 
-    rollout_datasets, _ = evaluate_policy(model, config, source, split, run)
-    for name, values in rollout_datasets.items():
+    rollout_datasets, rollout_records = evaluate_policy(model, config, source, split, run)
+    if len(rollout_datasets) != len(rollout_records):
+        raise ValueError("Rollout datasets and metric records differ in count")
+    rollout_by_name = {}
+    for (name, values), record in zip(rollout_datasets.items(), rollout_records):
+        rollout_by_name[name] = {**record, "artifact_name": name}
         values["true_rtg"] = discounted_returns(values["truth"], values["episode_id"], values["step_id"], config["gamma"])
         values["learned_rtg"] = discounted_returns(values["inferred"], values["episode_id"], values["step_id"], config["gamma"])
         datasets[name] = values
+        rollout_by_name[name].update(rollout_return_metrics(values, config["gamma"]))
         np.savez_compressed(run / f"{name}_rollouts.npz", **values)
 
     make_plots(model, history, datasets, source, split.test, config, diagnostic_dir)
-    test = datasets["test"]
     metrics = {
-        "test_immediate_reward": {
-            f"agent{agent + 1}": association(
-                test["truth"][:, agent], test["inferred"][:, agent]
-            )
-            for agent in range(2)
-        }
+        "reward_alignment": "arrival state",
+        "calibration": "none",
+        "gamma": config["gamma"],
+        "dataset": {
+            name: reward_metrics(datasets[name])
+            for name in ("training", "validation", "test")
+        },
+        "test_policy_and_td": behavioral_and_td_metrics(model, data, split, config),
+        "rollouts": {
+            name: {
+                **rollout_by_name[name],
+                "reward_diagnostics": reward_metrics(values),
+            }
+            for name, values in rollout_datasets.items()
+        },
     }
     write_json(diagnostic_dir / "metrics.json", metrics)
+    write_json(run / "rollout_metrics.json", rollout_by_name)
     write_json(
         run / "evaluation.json",
-        {"status": "completed", "metrics": "reward_diagnostics/metrics.json"},
+        {
+            "status": "completed",
+            "metrics": "reward_diagnostics/metrics.json",
+            "rollouts": "rollout_metrics.json",
+            "diagnostic_checkpoint": "model.pt",
+        },
     )
     return metrics
 
@@ -426,7 +637,9 @@ def main():
         config["action"]["size"],
         config["device"],
     )
-    split = split_episodes(data.episode_id, **config["split"], seed=config["seed"])
+    split = split_episodes(
+        data.episode_id, **config["split"], seed=_split_seed(config)
+    )
     metrics = evaluate_run(model, data, split, config, history, run)
     print(json.dumps(metrics, indent=2))
 

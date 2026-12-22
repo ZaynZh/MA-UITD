@@ -10,6 +10,10 @@ import numpy as np
 import torch
 
 
+def _model_device(model) -> torch.device:
+    return next(model.parameters()).device
+
+
 @torch.no_grad()
 def choose_action(model, states, candidates, agent, mode, generator):
     if candidates.ndim == 2:
@@ -70,7 +74,7 @@ def spread_step(positions, velocities, raw_actions):
 
 @torch.no_grad()
 def rollout_spread(model, episodes, mode):
-    device = model.reward_weights.device
+    device = _model_device(model)
     initial = np.stack([
         np.random.RandomState(50_000 + episode).uniform(-1, 1, (4, 2))
         for episode in range(episodes)
@@ -195,7 +199,7 @@ def rollout_push_matchup(
     expert_checkpoint, expert_checksum, action_force_directions,
     action_accelerations,
 ):
-    device = model.reward_weights.device
+    device = _model_device(model)
     expert = PushExpert(expert_checkpoint, expert_checksum)
     positions = source["agent_positions"][initial_rows].astype(np.float64).copy()
     velocities = source["agent_velocities"][initial_rows].astype(np.float64).copy()
@@ -265,7 +269,7 @@ def rollout_push_matchup(
 @torch.no_grad()
 def rollout_gems(model, episodes, mode, candidates):
     from .gems import GemsConfig, make_env
-    device = model.reward_weights.device
+    device = _model_device(model)
     config = GemsConfig()
     discrete = model.action_encoder.kind == "discrete"
     env = make_env(

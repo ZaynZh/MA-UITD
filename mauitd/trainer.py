@@ -13,7 +13,7 @@ import torch
 from .data import EpisodeSplit, NStepWindows, TrajectoryData
 from .losses import behavior_loss, successor_loss
 from .model import MAUITD
-from .sampling import ExpertActionSampler
+from .sampling import continuous_action_sampler
 
 
 @dataclass
@@ -26,6 +26,7 @@ class TrainingConfig:
     weight_l1: float = 0.05
     tau: float = 1e-4
     negatives: int = 16
+    negative_sampling: str = "uniform"
     temperature: float = 1.0
     evaluation_frequency: int = 2_000
     gradient_clip: float = 1.0
@@ -68,12 +69,19 @@ class Trainer:
         self.feature_parameters = feature_parameters
 
         device = data.states.device
-        self.bc_generator = np.random.default_rng(2)
-        self.td_generator = np.random.default_rng(1)
-        self.negative_generator = torch.Generator(device=device).manual_seed(3)
+        # Preserve the seed-zero streams and vary training randomness across seeds.
+        self.bc_generator = np.random.default_rng([2, seed])
+        self.td_generator = np.random.default_rng([1, seed])
+        self.negative_generator = torch.Generator(device=device).manual_seed(3 + seed)
         self.training_rows = np.asarray(split.training)
-        training_index = torch.as_tensor(self.training_rows, device=device)
-        self.negative_sampler = ExpertActionSampler(data.actions[training_index])
+        self.negative_sampler = None
+        if model.action_encoder.kind == "continuous":
+            training_index = torch.as_tensor(self.training_rows, device=device)
+            self.negative_sampler = continuous_action_sampler(
+                config.negative_sampling,
+                data.actions[training_index],
+                model.action_encoder.scale,
+            )
         self.td_rows = self.training_rows[windows.eligible[self.training_rows]]
 
     def _sample(self, rows: np.ndarray, generator: np.random.Generator) -> torch.Tensor:
@@ -87,7 +95,7 @@ class Trainer:
     def behavioral_update(self) -> float:
         rows = self._sample(self.training_rows, self.bc_generator)
         negatives = None
-        if self.model.action_encoder.kind == "continuous":
+        if self.negative_sampler is not None:
             negatives = self.negative_sampler.sample(
                 len(rows), self.config.negatives, self.negative_generator
             )
@@ -161,7 +169,7 @@ class Trainer:
         total = 0.0
         for batch in rows.split(4096):
             negatives = None
-            if self.model.action_encoder.kind == "continuous":
+            if self.negative_sampler is not None:
                 negatives = self.negative_sampler.sample(
                     len(batch), self.config.negatives, generator
                 )
@@ -204,6 +212,10 @@ class Trainer:
                     }
 
         assert best_state is not None
+        torch.save(
+            {"model": self.model.state_dict(), "step": self.config.steps},
+            output / "last_model.pt",
+        )
         self.model.load_state_dict(best_state)
         torch.save({"model": best_state, "best_validation_loss": best_loss}, output / "model.pt")
         (output / "history.json").write_text(json.dumps(history, indent=2) + "\n")
